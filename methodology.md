@@ -29,7 +29,9 @@ A signal is only used in a published index when it is:
 
 ## How a release is published
 
-Every index is re-measured and republished each month, automatically and without anyone editing the figures. Collection runs on the 1st on a GitHub machine. Some sites refuse a data-centre machine or answer it differently, so **Technical and Content & trust are then re-read for every business from an ordinary connection**, which also means those two pillars come from the same kind of connection every month. A failed re-read never replaces a good reading.
+Every index is re-measured and republished each month, automatically and without anyone editing the figures. Collection runs on the 1st on a GitHub machine. **Technical and Content & trust are then re-read for every business from a second machine**, and a failed re-read never replaces a good reading.
+
+Some sites refuse a data-centre machine, do not answer it, or show it a bot check instead of the page. That says something about our access, not about the business. Where neither attempt could read a site for one of those reasons, **the business keeps its last good reading for up to three months**, and its scorecard and the open data name the month that reading was taken. After three months the pillar counts as unmeasured and is left out of the score. If the site itself answers with an error, such as a missing page or a server fault, no earlier reading is used. A site we have never managed to read has no earlier reading to fall back on, so it is scored on what we could see. From November to December 2026 the second reading came from an ordinary connection instead, and no earlier readings were reused.
 
 Google profile detail and backlinks are bought in the first month of each quarter only, because they do not move meaningfully in thirty days. In other months the scorecard shows the last figures bought and says which release they came from. Neither is scored.
 
