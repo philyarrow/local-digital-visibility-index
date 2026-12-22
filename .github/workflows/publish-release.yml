@@ -1,0 +1,87 @@
+# The second half of a monthly release. interim-measurement.yml collects on the
+# 1st and takes about a day and a half; this publishes the result to the site.
+#
+# It runs daily rather than on completion, so a crash is retried the next day,
+# and a collection that never started or never finished is noticed. Once the
+# month is out, a run stops in seconds.
+#
+# Needs one secret, SITE_REPO_TOKEN, in the `publisher` environment: a
+# fine-grained token for philyarrow/hub.philyarrow only, with Contents and
+# Issues read and write. The environment must be limited to the main branch.
+# If the token expires, this run fails and GitHub emails about the failed run.
+#
+# DELIBERATELY only these two triggers. This repo is public and the token can
+# write to the live site: never add pull_request or pull_request_target.
+
+name: Publish monthly release
+
+on:
+  schedule:
+    # From the 2nd: collection is never done on the 1st.
+    - cron: '20 9 2-14 * *'
+  workflow_dispatch:
+    inputs:
+      period:
+        description: 'Month to publish, like 2027-01. Blank for this month'
+        type: string
+        default: ''
+      mode:
+        description: 'dry-run changes nothing. See the hold issue for the others'
+        type: choice
+        options: [dry-run, publish, clear-hold, accept-holds]
+        default: dry-run
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # Forks inherit the workflow file but must never run it.
+    if: github.repository == 'philyarrow/local-digital-visibility-index' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: publisher
+    timeout-minutes: 150
+    env:
+      PUBLISHER_HOME: ${{ github.workspace }}
+      GIT_AUTHOR_NAME: 'github-actions[bot]'
+      GIT_AUTHOR_EMAIL: 'github-actions[bot]@users.noreply.github.com'
+      GIT_COMMITTER_NAME: 'github-actions[bot]'
+      GIT_COMMITTER_EMAIL: 'github-actions[bot]@users.noreply.github.com'
+    steps:
+      # Full history and tags: the release compares scoring code with the last tag.
+      - uses: actions/checkout@v4
+        with:
+          path: pipeline
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: philyarrow/hub.philyarrow
+          token: ${{ secrets.SITE_REPO_TOKEN }}
+          path: site
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Publish
+        working-directory: pipeline/pipeline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITE_GH_TOKEN: ${{ secrets.SITE_REPO_TOKEN }}
+          # Through env, never interpolated into the script: here it is data.
+          PERIOD: ${{ inputs.period }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          ARGS=()
+          [ -z "${PERIOD:-}" ] || ARGS+=(--period "$PERIOD")
+          case "${MODE:-publish}" in
+            publish) ;;
+            dry-run|clear-hold|accept-holds) ARGS+=("--$MODE") ;;
+            *) echo "::error::unknown mode"; exit 1 ;;
+          esac
+          node publish-month.mjs ${ARGS[@]+"${ARGS[@]}"}
