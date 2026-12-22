@@ -284,7 +284,9 @@ function buildSite() {
 	/* Setup and build run in one container but fail differently: a registry that is
 	   down throws and is retried tomorrow, and only a site that does not build is a
 	   hold for a person. */
-	const container = sh('docker', ['run', '--detach', '--rm', '-v', `${copy}:/site`, '-w', '/site/new', BUILD_IMAGE, 'sleep', '3600']);
+	/* In a container "localhost" is both ::1 and 127.0.0.1. Astro's prerender server
+	   listened on one and was called on the other, so every build failed. */
+	const container = sh('docker', ['run', '--detach', '--rm', '-e', 'NODE_OPTIONS=--dns-result-order=ipv4first', '-v', `${copy}:/site`, '-w', '/site/new', BUILD_IMAGE, 'sleep', '3600']);
 	const inside = (script, opts) => sh('docker', ['exec', container, 'sh', '-c', script], opts);
 	inside('apt-get update -qq && apt-get install -qq -y fonts-liberation && npm ci --no-audit --no-fund');
 	const build = inside('npm run build 2>&1', { allowFail: true });
@@ -297,7 +299,9 @@ function checkSite() {
 	const bridges = sh('node', ['generate.mjs', '--check-bridges', '--site-root', SITE_REPO], { allowFail: true });
 	if (!bridges.ok) return [`Bridge links no longer resolve: ${bridges.out.slice(-400)}`];
 	const build = buildSite();
-	return build.ok ? [] : [`The site does not build: ${build.out.slice(-400)}`];
+	if (build.ok) return [];
+	log(`The site does not build. Full output:\n${build.out}`);
+	return [`The site does not build. The run's log has the full output, which ends: ${build.out.slice(-400)}`];
 }
 
 function commitReceipt() {
