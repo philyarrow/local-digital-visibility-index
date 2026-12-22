@@ -200,7 +200,7 @@ function useLastReadings(slugs) {
 	const entries = slugs.flatMap((slug) => businessRecords(slug).map(({ path, record }) => {
 		const out = applyLastReadings(record, store[readingKey(slug, record.url)], PERIOD, today);
 		if (out.record !== record) writeFileSync(path, JSON.stringify(out.record, null, 2) + '\n');
-		return { slug, ...out };
+		return { slug, original: record, ...out };
 	}));
 	const carried = entries.filter((e) => Object.keys(e.carried).length);
 	for (const slug of slugs) {
@@ -281,8 +281,14 @@ function buildSite() {
 	}
 	const copy = join(PUBLISHER_HOME, 'build-copy');
 	sh('rsync', ['-a', '--delete', '--exclude', '.git', '--exclude', 'node_modules', `${SITE_REPO}/`, `${copy}/`]);
-	const build = sh('docker', ['run', '--rm', '-v', `${copy}:/site`, '-w', '/site/new', BUILD_IMAGE,
-		'sh', '-c', 'apt-get update -qq && apt-get install -qq -y fonts-liberation && npm ci --no-audit --no-fund && npm run build'], { allowFail: true });
+	/* Setup and build run in one container but fail differently: a registry that is
+	   down throws and is retried tomorrow, and only a site that does not build is a
+	   hold for a person. */
+	const container = sh('docker', ['run', '--detach', '--rm', '-v', `${copy}:/site`, '-w', '/site/new', BUILD_IMAGE, 'sleep', '3600']);
+	const inside = (script, opts) => sh('docker', ['exec', container, 'sh', '-c', script], opts);
+	inside('apt-get update -qq && apt-get install -qq -y fonts-liberation && npm ci --no-audit --no-fund');
+	const build = inside('npm run build 2>&1', { allowFail: true });
+	sh('docker', ['kill', container], { allowFail: true });
 	if (build.ok) sh('rsync', ['-r', '--no-links', '--include', '*/', '--include', '*.png', '--exclude', '*', `${copy}/new/public/og/`, `${SITE_REPO}/new/public/og/`]);
 	return build;
 }
@@ -306,8 +312,11 @@ function commitReceipt() {
 	}
 	/* Forced locally only: main() has checked the tag is not on the remote, and a
 	   local one can be left behind by a push that failed. */
-	sh('git', ['pull', '--quiet', '--rebase', 'origin', 'main'], { cwd: PIPELINE_REPO });
 	sh('git', ['tag', '-f', PERIOD], { cwd: PIPELINE_REPO });
+	/* Merged after tagging, never rebased: the tag must stay on the code that
+	   scored this release, or next month's check would miss a scoring change
+	   pushed while this was running. */
+	sh('git', ['pull', '--quiet', '--no-rebase', '--no-edit', 'origin', 'main'], { cwd: PIPELINE_REPO });
 	sh('git', ['push', '--quiet', '--atomic', 'origin', 'main', `refs/tags/${PERIOD}`], { cwd: PIPELINE_REPO });
 }
 

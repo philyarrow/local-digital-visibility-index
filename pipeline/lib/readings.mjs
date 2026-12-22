@@ -33,8 +33,8 @@ const notRead = (pillar) => NOT_READ.test(pillar?.error ?? '');
 
 /* A bot check served with a 200. All three signs are needed: a few real
    homepages have no words and no viewport, but none of those says noindex.
-   Technical and Content are separate requests, so where one was refused
-   outright, the signs on the other are enough by themselves. */
+   Raw collections from before homepageOnce made two requests, so where one was
+   refused outright, the signs on the other are enough by themselves. */
 export function isChallengePage(pillars, key) {
 	const { technical, content } = pillars ?? {};
 	const technicalSigns = technical?.hasViewportMeta === false && technical?.indexable === false;
@@ -90,11 +90,14 @@ export function applyLastReadings(record, stored, period, today) {
    check and published nowhere, so they stay out of it. */
 const publicReading = ({ sitePhone, sitePostcode, ...reading }) => reading;
 
-/* The store for the next release. A carried reading keeps the month it was
+/* `original` is the record before applyLastReadings, because replacing one half of
+   a bot check hides the signs on the other.
+
+   The store for the next release. A carried reading keeps the month it was
    really taken, or it would renew itself for ever. */
 export function updateStore(store, entries, period, today) {
-	const updates = entries.flatMap(({ slug, record, reused = [] }) => {
-		const fresh = PILLARS.filter((key) => !reused.includes(key) && wasRead(record.pillars, key));
+	const updates = entries.flatMap(({ slug, record, original = record, reused = [] }) => {
+		const fresh = PILLARS.filter((key) => !reused.includes(key) && wasRead(original.pillars, key));
 		if (!fresh.length) return [];
 		const key = readingKey(slug, record.url);
 		return [[key, { ...store[key], ...Object.fromEntries(fresh.map((p) => [p, { period, takenOn: today, reading: publicReading(record.pillars[p]) }])) }]];

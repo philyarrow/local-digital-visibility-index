@@ -26,6 +26,7 @@ import { readFile, writeFile, readdir } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { collectTechnical, collectContent } from './collect.mjs';
+import { homepageOnce } from './lib/common.mjs';
 import { chooseReadings } from './lib/readings.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -50,9 +51,10 @@ const isTransient = (pillar) => TRANSIENT.test(pillar?.error ?? '');
 const needsRecheck = (rec) => ALL || PILLARS.some((p) => isTransient(rec.pillars?.[p]));
 
 async function recheck(path, rec, sectorCfg) {
+	const homepage = homepageOnce();
 	const { technical, content } = chooseReadings(rec.pillars, {
-		technical: await collectTechnical(rec.url),
-		content: await collectContent(rec.url, sectorCfg),
+		technical: await collectTechnical(rec.url, homepage),
+		content: await collectContent(rec.url, sectorCfg, homepage),
 	});
 	const next = {
 		...rec,

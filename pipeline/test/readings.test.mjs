@@ -162,3 +162,11 @@ test('a carried reading ages: days since the last change keep counting', () => {
 	const { record: next } = applyLastReadings(record(failed('homepage HTTP 403')), stored, '2027-01', '2027-01-03');
 	assert.equal(next.pillars.content.contentFreshnessDays, 111);
 });
+
+test('a half bot check is not stored after the other half has been replaced', () => {
+	const pillars = { technical: challenge.technical, content: refused };
+	const stored = { content: storeAt('2026-12')[KEY].content };
+	const out = applyLastReadings(record(pillars), stored, '2027-01', '2027-01-03');
+	const next = updateStore({ [KEY]: stored }, [{ slug: 'bath-vets', original: record(pillars), ...out }], '2027-01', '2027-01-03');
+	assert.equal(next[KEY].technical, undefined);
+});
