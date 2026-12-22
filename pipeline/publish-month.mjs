@@ -43,6 +43,7 @@ const WORKFLOW = 'interim-measurement.yml';
 /* main in normal use. Set only to rehearse a branch with --dry-run. */
 const BRANCH = process.env.PUBLISHER_BRANCH ?? 'main';
 
+const BUILD_IMAGE = 'node:22-bookworm';
 const RECHECK_CONCURRENCY = 6;
 const ALERT_IF_NOT_READY_AFTER_DAY = 5;
 const LIVE_POLL_ATTEMPTS = 30;
@@ -116,10 +117,10 @@ function alert(title, body, { close = false } = {}) {
 	log(`Raised ${url}`);
 }
 
-function hold(reasons) {
+function hold(reasons, { canAccept = true } = {}) {
 	const list = reasons.map((r) => `- ${r}`).join('\n');
 	if (issuesTitled(HOLD_TITLE, 'open').length) return log(`Still held:\n${list}`);
-	return alert(HOLD_TITLE, `Nothing was published, and the site still shows the previous release. The measurement is kept.\n\n${list}\n\nNothing more happens while this issue is open. Go to https://github.com/${PIPELINE_SLUG}/actions/workflows/publish-release.yml, choose Run workflow, set the period to ${PERIOD}, and pick:\n\n- **clear-hold** once the cause is fixed. Every check runs again.\n- **accept-holds** to publish anyway. The changelog states any scoring change.`);
+	return alert(HOLD_TITLE, `Nothing was published, and the site still shows the previous release. The measurement is kept.\n\n${list}\n\nNothing more happens while this issue is open. Go to https://github.com/${PIPELINE_SLUG}/actions/workflows/publish-release.yml, choose Run workflow, set the period to ${PERIOD}, and pick:\n\n- **clear-hold** once the cause is fixed. Every check runs again.${canAccept ? '\n- **accept-holds** to publish anyway. The changelog states any scoring change.' : ''}`);
 }
 
 function freshClones() {
@@ -197,7 +198,7 @@ function carryPaidEnrichment(slugs) {
 function useLastReadings(slugs) {
 	const store = JSON.parse(readFileSync(READINGS_FILE, 'utf8'));
 	const entries = slugs.flatMap((slug) => businessRecords(slug).map(({ path, record }) => {
-		const out = applyLastReadings(record, store[readingKey(slug, record.url)], PERIOD);
+		const out = applyLastReadings(record, store[readingKey(slug, record.url)], PERIOD, today);
 		if (out.record !== record) writeFileSync(path, JSON.stringify(out.record, null, 2) + '\n');
 		return { slug, ...out };
 	}));
@@ -206,7 +207,7 @@ function useLastReadings(slugs) {
 		const byUrl = Object.fromEntries(carried.filter((e) => e.slug === slug).map((e) => [e.record.url, e.carried]));
 		writeFileSync(join(DATA_DIR, slug, '_carried.json'), JSON.stringify(byUrl, null, 2) + '\n');
 	}
-	writeFileSync(READINGS_FILE, JSON.stringify(updateStore(store, entries, PERIOD), null, 1) + '\n');
+	writeFileSync(READINGS_FILE, JSON.stringify(updateStore(store, entries, PERIOD, today), null, 1) + '\n');
 	log(`${carried.length} businesses keep an earlier reading`);
 	return carried.length;
 }
@@ -267,12 +268,29 @@ function generateAll() {
 	sh('./regenerate-all.sh', [SITE_REPO, '--release', PERIOD], { capture: false });
 }
 
+/* The build runs the site's npm dependencies, and on a runner this process and
+   both clones hold tokens that can write to the live site. So there it happens
+   in a container that sees a copy of the files, and no token, clone or process
+   of ours. The cards it draws are the only thing taken back,
+   and the font is for them: Liberation Sans stands in for Arial. */
+function buildSite() {
+	if (process.env.PUBLISHER_BUILD !== 'container') {
+		const siteNew = join(SITE_REPO, 'new');
+		sh('npm', ['ci', '--no-audit', '--no-fund'], { cwd: siteNew });
+		return sh('npm', ['run', 'build'], { cwd: siteNew, allowFail: true });
+	}
+	const copy = join(PUBLISHER_HOME, 'build-copy');
+	sh('rsync', ['-a', '--delete', '--exclude', '.git', '--exclude', 'node_modules', `${SITE_REPO}/`, `${copy}/`]);
+	const build = sh('docker', ['run', '--rm', '-v', `${copy}:/site`, '-w', '/site/new', BUILD_IMAGE,
+		'sh', '-c', 'apt-get update -qq && apt-get install -qq -y fonts-liberation && npm ci --no-audit --no-fund && npm run build'], { allowFail: true });
+	if (build.ok) sh('rsync', ['-r', '--no-links', '--include', '*/', '--include', '*.png', '--exclude', '*', `${copy}/new/public/og/`, `${SITE_REPO}/new/public/og/`]);
+	return build;
+}
+
 function checkSite() {
 	const bridges = sh('node', ['generate.mjs', '--check-bridges', '--site-root', SITE_REPO], { allowFail: true });
 	if (!bridges.ok) return [`Bridge links no longer resolve: ${bridges.out.slice(-400)}`];
-	const siteNew = join(SITE_REPO, 'new');
-	sh('npm', ['ci', '--no-audit', '--no-fund'], { cwd: siteNew });
-	const build = sh('npm', ['run', 'build'], { cwd: siteNew, allowFail: true });
+	const build = buildSite();
 	return build.ok ? [] : [`The site does not build: ${build.out.slice(-400)}`];
 }
 
@@ -288,8 +306,9 @@ function commitReceipt() {
 	}
 	/* Forced locally only: main() has checked the tag is not on the remote, and a
 	   local one can be left behind by a push that failed. */
+	sh('git', ['pull', '--quiet', '--rebase', 'origin', 'main'], { cwd: PIPELINE_REPO });
 	sh('git', ['tag', '-f', PERIOD], { cwd: PIPELINE_REPO });
-	sh('git', ['push', '--quiet', 'origin', 'main', `refs/tags/${PERIOD}`], { cwd: PIPELINE_REPO });
+	sh('git', ['push', '--quiet', '--atomic', 'origin', 'main', `refs/tags/${PERIOD}`], { cwd: PIPELINE_REPO });
 }
 
 function commitSite(summary) {
@@ -364,7 +383,7 @@ async function main() {
 	else if (!DRY_RUN && !ACCEPT_HOLDS && issuesTitled(HOLD_TITLE, 'open').length) return log(`${PERIOD} is held. See the issue, or run with --clear-hold or --accept-holds`);
 	/* A public receipt with no matching page means an earlier run stopped halfway.
 	   A re-read now would give different numbers, so a person decides. */
-	if (!DRY_RUN && receiptTagExists()) return hold([`Tag ${PERIOD} is already on the pipeline repo, but the site has no ${releaseLabel(PERIOD)} release. An earlier run stopped between the two pushes. Check the tag, delete it if the receipt is wrong, then run with --clear-hold.`]);
+	if (!DRY_RUN && receiptTagExists()) return hold([`Tag ${PERIOD} is already on the pipeline repo, but the site has no ${releaseLabel(PERIOD)} release. An earlier run stopped between the two pushes. Check the tag, delete it if the receipt is wrong, then use clear-hold.`], { canAccept: false });
 
 	const run = findRun();
 	if (!run) return notReady(`No measurement run for ${releaseLabel(PERIOD)} yet`);
@@ -399,6 +418,6 @@ main().catch((e) => {
 	console.error(e);
 	/* A crash is not a verdict on the data, so it is not a hold: the next daily
 	   run tries again. One alert per day at most, as the schedule is daily. */
-	try { if (PUBLISHER_HOME) alert(`Index release failed: ${PERIOD}`, `The publisher crashed, so nothing further was published. It tries again on its next daily run.\n\n\`\`\`\n${String(e.message ?? e).slice(0, 1500)}\n\`\`\``); } catch (alertError) { console.error(alertError); }
+	try { if (PUBLISHER_HOME) alert(`Index release failed: ${PERIOD}`, `The publisher crashed, so nothing further was published. It tries again on the next daily run, until the 28th, unless a hold issue for this month is open. If one is, run it by hand.\n\n\`\`\`\n${String(e.message ?? e).slice(0, 1500)}\n\`\`\``); } catch (alertError) { console.error(alertError); }
 	process.exit(1);
 });

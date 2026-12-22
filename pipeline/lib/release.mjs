@@ -295,7 +295,7 @@ function scoringSentence(scoringChanges) {
 function carriedSentence(firms) {
 	if (!firms) return '';
 	const [subject, verb] = firms === 1 ? ['1 business', 'keeps its'] : [`${count(firms)} businesses`, 'keep their'];
-	return ` ${subject} could not be read on either attempt, because the site refused our crawler or did not answer it, and ${verb} last good reading for up to three months. The scorecard gives the month of that reading.`;
+	return ` ${subject} could not be read on either attempt, because the site refused our crawler, did not answer it or showed it a bot check, and ${verb} last good reading for up to three months. The scorecard gives the month of that reading.`;
 }
 
 export function changelogEntry(summary, { period, publishedOn, collectedFrom, collectedTo, recheckedOn, scoringChanges = [], expectedCount = null, carriedFirms = 0 }) {

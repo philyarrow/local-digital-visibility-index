@@ -29,14 +29,21 @@ export const normaliseUrl = (u) => String(u ?? '').toLowerCase()
 /* Per index, because Content is read against the sector's own credentials. */
 export const readingKey = (slug, url) => `${slug} ${normaliseUrl(url)}`;
 
+const notRead = (pillar) => NOT_READ.test(pillar?.error ?? '');
+
 /* A bot check served with a 200. All three signs are needed: a few real
-   homepages have no words and no viewport, but none of those says noindex. */
-export function isChallengePage(pillars) {
+   homepages have no words and no viewport, but none of those says noindex.
+   Technical and Content are separate requests, so where one was refused
+   outright, the signs on the other are enough by themselves. */
+export function isChallengePage(pillars, key) {
 	const { technical, content } = pillars ?? {};
-	return content?.wordCount === 0 && technical?.hasViewportMeta === false && technical?.indexable === false;
+	const technicalSigns = technical?.hasViewportMeta === false && technical?.indexable === false;
+	const contentSigns = content?.wordCount === 0;
+	if (key === 'technical') return technicalSigns && (contentSigns || notRead(content));
+	return contentSigns && (technicalSigns || notRead(technical));
 }
 
-const wasRead = (pillars, key) => Boolean(pillars?.[key]) && !pillars[key].error && !pillars[key].stub && !isChallengePage(pillars);
+const wasRead = (pillars, key) => Boolean(pillars?.[key]) && !pillars[key].error && !pillars[key].stub && !isChallengePage(pillars, key);
 
 /* A reading beats a failure, whichever attempt got it. The second attempt wins
    when both reached the site, so it is the later one that is published. */
@@ -46,20 +53,25 @@ export function chooseReadings(first, second) {
 	)));
 }
 
-function needsLastReading(pillars, key) {
-	return isChallengePage(pillars) || NOT_READ.test(pillars?.[key]?.error ?? '');
+const needsLastReading = (pillars, key) => isChallengePage(pillars, key) || notRead(pillars?.[key]);
+
+/* The one figure in a reading that counts from the day it was taken. */
+function aged({ takenOn, reading }, today) {
+	if (typeof reading.contentFreshnessDays !== 'number') return reading;
+	const days = Math.round((Date.parse(today) - Date.parse(takenOn)) / 86400000);
+	return { ...reading, contentFreshnessDays: reading.contentFreshnessDays + days };
 }
 
 /* score.mjs reads both of these as unmeasured, and leaves the pillar out. */
 const unmeasured = (key, error) => (key === 'technical' ? { stub: true, error } : { error });
 
-export function applyLastReadings(record, stored, period) {
+export function applyLastReadings(record, stored, period, today) {
 	const due = PILLARS.filter((key) => stored?.[key] && needsLastReading(record.pillars, key));
-	if (!due.length) return { record, carried: {} };
+	if (!due.length) return { record, carried: {}, reused: [] };
 
 	const usable = due.filter((key) => monthsBetween(stored[key].period, period) <= MAX_CARRY_MONTHS);
 	const replaced = Object.fromEntries(due.map((key) => [key, usable.includes(key)
-		? stored[key].reading
+		? aged(stored[key], today)
 		: unmeasured(key, record.pillars[key].error ?? 'homepage was a bot check')]));
 	return {
 		record: {
@@ -67,7 +79,10 @@ export function applyLastReadings(record, stored, period) {
 			pillars: { ...record.pillars, ...replaced },
 			errors: (record.errors ?? []).filter((e) => !usable.some((key) => e.startsWith(`${key}: `))),
 		},
-		carried: Object.fromEntries(usable.map((key) => [key, stored[key].period])),
+		/* A release that stopped halfway can leave this month's own readings in
+		   the store. Using one is right; dating it to an earlier month is not. */
+		carried: Object.fromEntries(usable.filter((key) => stored[key].period !== period).map((key) => [key, stored[key].period])),
+		reused: usable,
 	};
 }
 
@@ -77,12 +92,12 @@ const publicReading = ({ sitePhone, sitePostcode, ...reading }) => reading;
 
 /* The store for the next release. A carried reading keeps the month it was
    really taken, or it would renew itself for ever. */
-export function updateStore(store, entries, period) {
-	const updates = entries.flatMap(({ slug, record, carried }) => {
-		const fresh = PILLARS.filter((key) => !carried[key] && wasRead(record.pillars, key));
+export function updateStore(store, entries, period, today) {
+	const updates = entries.flatMap(({ slug, record, reused = [] }) => {
+		const fresh = PILLARS.filter((key) => !reused.includes(key) && wasRead(record.pillars, key));
 		if (!fresh.length) return [];
 		const key = readingKey(slug, record.url);
-		return [[key, { ...store[key], ...Object.fromEntries(fresh.map((p) => [p, { period, reading: publicReading(record.pillars[p]) }])) }]];
+		return [[key, { ...store[key], ...Object.fromEntries(fresh.map((p) => [p, { period, takenOn: today, reading: publicReading(record.pillars[p]) }])) }]];
 	});
 	return { ...store, ...Object.fromEntries(updates) };
 }
