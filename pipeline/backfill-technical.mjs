@@ -13,13 +13,10 @@
  * record that still fails keeps its failure. Nothing paid is touched, and no
  * other pillar is rewritten, so any movement is attributable to this one fix.
  *
- * --all re-reads every business rather than only the failures, and is how a
- * monthly release gets both pillars from one connection. Collection runs on a
- * GitHub machine, and from there some sites refuse the request (403), drop it,
- * or answer 200 with a page that is not the site, which reads as a site with no
- * sitemap, viewport or schema. In November 2026 that wrongly zeroed 17 listings, and
- * about half of the other falls we tested went away on a re-read. A failed re-read never replaces
- * a good reading.
+ * --all re-reads every business rather than only the failures. A monthly release
+ * does this from a second GitHub machine, a day or more after collection, which
+ * recovers sites that refused or dropped the first. A failed re-read, or a bot
+ * check answered with a 200, never replaces a good reading (lib/readings.mjs).
  *
  *   node backfill-technical.mjs            # every published index
  *   node backfill-technical.mjs <slug> …   # named indices
@@ -29,7 +26,8 @@ import { readFile, writeFile, readdir } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { collectTechnical, collectContent } from './collect.mjs';
-import { chooseReading } from './lib/release.mjs';
+import { homepageOnce } from './lib/common.mjs';
+import { chooseReadings } from './lib/readings.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -53,8 +51,11 @@ const isTransient = (pillar) => TRANSIENT.test(pillar?.error ?? '');
 const needsRecheck = (rec) => ALL || PILLARS.some((p) => isTransient(rec.pillars?.[p]));
 
 async function recheck(path, rec, sectorCfg) {
-	const technical = chooseReading(rec.pillars?.technical, await collectTechnical(rec.url));
-	const content = chooseReading(rec.pillars?.content, await collectContent(rec.url, sectorCfg));
+	const homepage = homepageOnce();
+	const { technical, content } = chooseReadings(rec.pillars, {
+		technical: await collectTechnical(rec.url, homepage),
+		content: await collectContent(rec.url, sectorCfg, homepage),
+	});
 	const next = {
 		...rec,
 		pillars: { ...rec.pillars, technical, content },

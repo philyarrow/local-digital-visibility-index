@@ -10,7 +10,8 @@ import {
 	calendarQuarter,
 	isPeriod,
 	latestPriorSnapshot,
-	chooseReading,
+	SCORING_FILES,
+	monthsBetween,
 	carryForwardPaid,
 	summariseRelease,
 	findHolds,
@@ -81,23 +82,6 @@ test('latestPriorSnapshot orders quarters and months together', () => {
 test('latestPriorSnapshot ignores superseded files and returns null when nothing is earlier', () => {
 	assert.equal(latestPriorSnapshot(['q3-2026-superseded-2026-10-03.json'], { period: '2026-11' }), null);
 	assert.equal(latestPriorSnapshot(['2026-12.json'], { period: '2026-11' }), null);
-});
-
-test('chooseReading prefers the recheck when it reached the site', () => {
-	const github = { hasSitemap: false };
-	const recheck = { hasSitemap: true };
-	assert.deepEqual(chooseReading(github, recheck), recheck);
-});
-
-test('chooseReading keeps a real reading when the recheck failed', () => {
-	const github = { hasSitemap: true };
-	assert.deepEqual(chooseReading(github, { error: 'fetch failed' }), github);
-});
-
-test('chooseReading records the recheck failure when neither reached the site', () => {
-	const recheck = { error: 'homepage HTTP 404' };
-	assert.deepEqual(chooseReading({ error: 'fetch failed' }, recheck), recheck);
-	assert.deepEqual(chooseReading(undefined, recheck), recheck);
 });
 
 test('carryForwardPaid fills only what the month did not buy, and dates it', () => {
@@ -321,4 +305,25 @@ test('summariseRelease counts large Technical drops, zero or not', () => {
 test('findHolds stops a burst of large Technical drops', () => {
 	const s = { ...summariseRelease([pairFor()]), largeTechnicalDrops: 1000 };
 	assert.match(findHolds(s, CLEAN_CONTEXT).join(), /1000 businesses lost 40 or more points on Technical/);
+});
+
+test('monthsBetween counts across a year end', () => {
+	assert.equal(monthsBetween('2026-11', '2027-02'), 3);
+	assert.equal(monthsBetween('2027-01', '2027-01'), 0);
+});
+
+test('changelogEntry says how many firms are on an earlier reading, and never claims an ordinary connection', () => {
+	const entry = changelogEntry(summariseRelease([pairFor()]), { ...ENTRY_DATES, carriedFirms: 33 });
+	assert.match(entry, /33 businesses could not be read/);
+	assert.match(entry, /last good reading/);
+	assert.doesNotMatch(entry, /ordinary connection/);
+});
+
+test('changelogEntry handles one carried firm, and none', () => {
+	assert.match(changelogEntry(summariseRelease([pairFor()]), { ...ENTRY_DATES, carriedFirms: 1 }), /1 business could not be read/);
+	assert.doesNotMatch(changelogEntry(summariseRelease([pairFor()]), ENTRY_DATES), /last good reading/);
+});
+
+test('a change to the last-good-reading rule counts as a scoring change', () => {
+	assert.ok(SCORING_FILES.includes('pipeline/lib/readings.mjs'));
 });

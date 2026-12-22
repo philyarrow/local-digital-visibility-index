@@ -50,7 +50,7 @@ import {
 	parseSeed,
 	slugify,
 	indexSlugFromSeed,
-	fetchWithTimeout, fetchHomepage,
+	fetchWithTimeout, fetchHomepage, homepageOnce,
 } from './lib/common.mjs';
 import {
 	loadEnv,
@@ -143,7 +143,7 @@ async function collectSpeed(url) {
 
 /* Returns flags about HTTPS, schema, sitemap, robots, viewport, indexability.
    Exported for backfill-technical.mjs, for the same reason collectContent is. */
-export async function collectTechnical(url) {
+export async function collectTechnical(url, homepage = fetchHomepage) {
 	const out = {
 		source: 'Live HTTP fetch + parse',
 		https: null,
@@ -161,7 +161,7 @@ export async function collectTechnical(url) {
 	};
 	let html = '';
 	try {
-		const res = await fetchHomepage(url, { headers: { 'User-Agent': UA } }, 20000);
+		const res = await homepage(url, { headers: { 'User-Agent': UA } }, 20000);
 		out.finalUrl = res.url || url;
 		out.https = (out.finalUrl || '').startsWith('https://');
 		// X-Robots-Tag header can also carry noindex
@@ -266,7 +266,7 @@ async function readForPeople(aboutUrl) {
 /* Exported so a correction can re-run this one check without re-collecting
    everything. Re-measuring all six pillars to fix one signal would mix the fix
    with genuine drift and make the change unattributable. */
-export async function collectContent(url, sectorCfg) {
+export async function collectContent(url, sectorCfg, homepage = fetchHomepage) {
 	const out = {
 		source: 'Live homepage parse, and the About page when the homepage introduces nobody',
 		hasAboutLink: null,
@@ -309,7 +309,7 @@ export async function collectContent(url, sectorCfg) {
 	   third-party businesses that was not true. Counting pages a site publishes
 	   is a different quantity and naming it "indexed" would repeat the error. */
 	try {
-		const res = await fetchHomepage(url, { headers: { 'User-Agent': UA } }, 20000);
+		const res = await homepage(url, { headers: { 'User-Agent': UA } }, 20000);
 		if (!res.ok) { out.error = `homepage HTTP ${res.status}`; return out; }
 		const rawHtml = await res.text();
 		const html = rawHtml.toLowerCase();
@@ -834,10 +834,11 @@ async function collectBusiness(biz, indexSlug, shared, cfg) {
 	   Each degrades to nulls without its key or on any error, and a null is
 	   excluded rather than scored as zero — the rule the whole pipeline
 	   follows. */
+	const homepage = homepageOnce();
 	const steps = [
 		['speed', () => collectSpeed(biz.url)],
-		['technical', () => collectTechnical(biz.url)],
-		['content', () => collectContent(biz.url, shared.sector)],
+		['technical', () => collectTechnical(biz.url, homepage)],
+		['content', () => collectContent(biz.url, shared.sector, homepage)],
 	];
 
 	const enrichers = [

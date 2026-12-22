@@ -38,6 +38,7 @@ export const SCORING_FILES = [
 	'pipeline/collect.mjs',
 	'pipeline/lib/common.mjs',
 	'pipeline/lib/match.mjs',
+	'pipeline/lib/readings.mjs',
 	'pipeline/lib/people.mjs',
 	'pipeline/lib/basket.mjs',
 	'pipeline/lib/dataforseo.mjs',
@@ -55,6 +56,12 @@ function parsePeriod(period) {
 	const m = String(period).match(PERIOD);
 	if (!m) throw new Error(`'${period}' is not a period (YYYY-MM)`);
 	return { year: Number(m[1]), month: Number(m[2]) };
+}
+
+export function monthsBetween(from, to) {
+	const a = parsePeriod(from);
+	const b = parsePeriod(to);
+	return (b.year - a.year) * 12 + b.month - a.month;
 }
 
 export function releaseLabel(period) {
@@ -87,14 +94,6 @@ export function latestPriorSnapshot(filenames, { period = null, quarter = null }
 		.filter(({ order }) => order !== null && order < current)
 		.sort((a, b) => a.order - b.order);
 	return candidates.at(-1)?.file ?? null;
-}
-
-/* A reading beats an error, whichever connection got it. The recheck wins when
-   both reached the site, so every firm's Technical and Content come from the
-   same place month to month. */
-export function chooseReading(github, recheck) {
-	if (recheck?.error && github && !github.error) return github;
-	return recheck;
 }
 
 /* Paid enrichment is bought in the first month of a quarter only. The months
@@ -293,7 +292,13 @@ function scoringSentence(scoringChanges) {
 	return 'Nothing in the scoring changed between the two releases: the code that sets the weights, the pillar formulas, the keyword baskets and the way search results are matched to businesses is unchanged, and the release checks that before publishing.';
 }
 
-export function changelogEntry(summary, { period, publishedOn, collectedFrom, collectedTo, recheckedOn, scoringChanges = [], expectedCount = null }) {
+function carriedSentence(firms) {
+	if (!firms) return '';
+	const [subject, verb] = firms === 1 ? ['1 business', 'keeps its'] : [`${count(firms)} businesses`, 'keep their'];
+	return ` ${subject} could not be read on either attempt, because the site refused our crawler, did not answer it or showed it a bot check, and ${verb} last good reading for up to three months. The scorecard gives the month of that reading.`;
+}
+
+export function changelogEntry(summary, { period, publishedOn, collectedFrom, collectedTo, recheckedOn, scoringChanges = [], expectedCount = null, carriedFirms = 0 }) {
 	const label = releaseLabel(period);
 	const indexCount = summary.indexSlugs.length;
 	const complete = expectedCount === null || expectedCount === indexCount;
@@ -302,7 +307,7 @@ export function changelogEntry(summary, { period, publishedOn, collectedFrom, co
 	const headline = `**${count(summary.changed)} of ${count(summary.firms)} businesses have a different Digital Visibility Score from ${summary.priorLabel} — ${count(summary.higher)} higher, ${count(summary.lower)} lower — ${count(summary.rankChanged)} changed rank, and ${summary.newFirstPlaces.length} of ${indexCount} indices have a new first place.**`;
 	return [
 		`### ${humanDate(publishedOn)} (release) — ${label}: ${title}`,
-		`${scope} collected again ${humanRange(collectedFrom, collectedTo)}, scored, and published automatically as the ${label} release. Technical and Content & trust were re-read for every business on ${humanDate(recheckedOn)} from an ordinary connection, because some sites refuse or answer differently to the data-centre machine that runs the collection.`,
+		`${scope} collected again ${humanRange(collectedFrom, collectedTo)}, scored, and published automatically as the ${label} release. Technical and Content & trust were re-read for every business on ${humanDate(recheckedOn)} from a second machine.${carriedSentence(carriedFirms)}`,
 		`${headline} ${scoringSentence(scoringChanges)} We record the movement; we do not claim to know why any of it happened.`,
 		pillarsSection(summary.pillars),
 		zerosSection(summary.newTechnicalZeros),

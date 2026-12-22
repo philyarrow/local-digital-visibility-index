@@ -1,23 +1,26 @@
 #!/usr/bin/env node
 /* Publish the month's measurement, unattended.
  *
- * The GitHub workflow collects and pays. This runs afterwards on Phil's Mac, and
- * spends nothing: it restores the raw collection from the workflow's artifacts,
- * re-reads Technical and Content from an ordinary connection, scores, generates, checks,
- * then commits and pushes. Pushing the site repo's main is what deploys.
+ * One workflow collects and pays. This runs afterwards in another
+ * (.github/workflows/publish-release.yml), and spends nothing: it restores the
+ * raw collection from the first workflow's artifacts, re-reads Technical and
+ * Content, falls back to a firm's last good reading where its site refuses us
+ * (lib/readings.mjs), scores, generates, checks, then commits and pushes.
+ * Pushing the site repo's main is what deploys.
  *
- * It works ONLY in the publisher's own clones (see publisher/install.sh), because
- * it resets them hard. assertOwnClones refuses to run anywhere else.
+ * It works ONLY in clones inside PUBLISHER_HOME, because it resets them hard.
+ * assertOwnClones refuses to run anywhere else.
  *
- *   node publish-month.mjs                 # what launchd runs daily
+ *   node publish-month.mjs                 # what the workflow runs daily
  *   node publish-month.mjs --dry-run       # everything except commit and push
  *   node publish-month.mjs --period 2026-11
  *   node publish-month.mjs --clear-hold    # try again, with every check still on
  *   node publish-month.mjs --accept-holds  # a person has read the holds; publish
  *
  * Anything found wrong becomes a hold: nothing is published, the measurement is
- * kept, and an issue on the private site repo emails Phil. A hold is remembered,
- * so a daily run does not repeat the work or the email.
+ * kept, and an issue on the private site repo emails Phil. The open issue IS the
+ * hold: a runner keeps no files between days, so a daily run looks for it and
+ * neither repeats the work nor the email. --clear-hold closes it.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -25,6 +28,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync,
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadManualIds } from './lib/identity.mjs';
+import { applyLastReadings, normaliseUrl, readingKey, updateStore } from './lib/readings.mjs';
 import {
 	SCORING_FILES, carryForwardPaid, changelogEntry, findHolds, hasReleaseEntry,
 	insertChangelogEntry, isPeriod, latestPriorSnapshot, releaseLabel, summariseRelease,
@@ -39,8 +43,9 @@ const WORKFLOW = 'interim-measurement.yml';
 /* main in normal use. Set only to rehearse a branch with --dry-run. */
 const BRANCH = process.env.PUBLISHER_BRANCH ?? 'main';
 
+const BUILD_IMAGE = 'node:22-bookworm';
 const RECHECK_CONCURRENCY = 6;
-const ALERT_IF_NO_RUN_AFTER_DAY = 5;
+const ALERT_IF_NOT_READY_AFTER_DAY = 5;
 const LIVE_POLL_ATTEMPTS = 30;
 const LIVE_POLL_MS = 60_000;
 
@@ -54,18 +59,24 @@ const PERIOD = periodAt === -1 ? today.slice(0, 7) : argv[periodAt + 1];
 
 const PUBLISHER_HOME = process.env.PUBLISHER_HOME;
 const SITE_REPO = PUBLISHER_HOME ? join(PUBLISHER_HOME, 'site') : null;
-const STATE_DIR = PUBLISHER_HOME ? join(PUBLISHER_HOME, 'state') : null;
 const DATA_DIR = join(HERE, 'data');
 const SNAPSHOTS = join(PIPELINE_REPO, 'data');
+/* Each firm's last good Technical and Content readings. Committed with the receipt. */
+const READINGS_FILE = join(HERE, 'last-readings.json');
 
 /* Nothing here should be able to spend money, whatever the shell has exported. */
 const CHILD_ENV = Object.fromEntries(Object.entries(process.env)
-	.filter(([k]) => !['DATAFORSEO_AUTH', 'PAGESPEED_API_KEY', 'COMPANIES_HOUSE_KEY'].includes(k)));
+	.filter(([k]) => !['DATAFORSEO_AUTH', 'PAGESPEED_API_KEY', 'COMPANIES_HOUSE_KEY', 'GH_TOKEN', 'SITE_GH_TOKEN'].includes(k)));
+
+/* Only gh gets a token, and only the one for the repo it is asked about. With
+   neither set, gh uses the login of whoever runs this. */
+const PIPELINE_GH = { GH_TOKEN: process.env.GH_TOKEN };
+const SITE_GH = { GH_TOKEN: process.env.SITE_GH_TOKEN ?? process.env.GH_TOKEN };
 
 const log = (msg) => console.log(`[${new Date().toISOString()}] ${msg}`);
 
-function sh(cmd, args, { cwd = HERE, allowFail = false, capture = true } = {}) {
-	const res = spawnSync(cmd, args, { cwd, env: CHILD_ENV, encoding: 'utf8', stdio: capture ? 'pipe' : 'inherit', maxBuffer: 1 << 28 });
+function sh(cmd, args, { cwd = HERE, allowFail = false, capture = true, env = {} } = {}) {
+	const res = spawnSync(cmd, args, { cwd, env: { ...CHILD_ENV, ...env }, encoding: 'utf8', stdio: capture ? 'pipe' : 'inherit', maxBuffer: 1 << 28 });
 	if (res.status !== 0 && !allowFail) {
 		throw new Error(`${cmd} ${args.join(' ')} failed (exit ${res.status}): ${String(res.stderr ?? '').slice(-800)}`);
 	}
@@ -76,16 +87,24 @@ function assertOwnClones() {
 	if (!PUBLISHER_HOME) throw new Error('PUBLISHER_HOME is not set. This resets git clones hard, so it only runs in the ones publisher/install.sh made.');
 	const own = realpathSync(PUBLISHER_HOME) + sep;
 	if (!realpathSync(PIPELINE_REPO).startsWith(own)) throw new Error(`Refusing to run from ${PIPELINE_REPO}: not inside ${own}`);
-	if (!existsSync(join(SITE_REPO, '.git'))) throw new Error(`No site clone at ${SITE_REPO}. Run publisher/install.sh.`);
+	if (!existsSync(join(SITE_REPO, '.git'))) throw new Error(`No site clone at ${SITE_REPO}.`);
 }
 
-const markerPath = (kind) => join(STATE_DIR, `${PERIOD}.${kind}`);
-const hasMarker = (kind) => existsSync(markerPath(kind));
+const HOLD_TITLE = `Index release held: ${releaseLabel(PERIOD)}`;
+const LATE_TITLE = `Index release late: ${releaseLabel(PERIOD)}`;
 
-function setMarker(kind, text) {
-	if (DRY_RUN) return;
-	mkdirSync(STATE_DIR, { recursive: true });
-	writeFileSync(markerPath(kind), text);
+/* Issue urls with exactly this title. Listed rather than searched: GitHub's
+   search index lags, and a missed hold would publish what a check stopped. */
+function issuesTitled(title, state) {
+	const issues = JSON.parse(sh('gh', ['issue', 'list', '-R', SITE_SLUG, '--state', state, '--limit', '200', '--json', 'title,url'], { env: SITE_GH }));
+	return issues.filter((i) => i.title === title).map((i) => i.url);
+}
+
+function clearHold() {
+	for (const url of issuesTitled(HOLD_TITLE, 'open')) {
+		if (DRY_RUN) log(`DRY RUN, would close ${url}`);
+		else sh('gh', ['issue', 'close', url, '-R', SITE_SLUG], { env: SITE_GH });
+	}
 }
 
 function alert(title, body, { close = false } = {}) {
@@ -93,16 +112,15 @@ function alert(title, body, { close = false } = {}) {
 		log(`DRY RUN, would raise: ${title}\n${body}`);
 		return;
 	}
-	const url = sh('gh', ['issue', 'create', '-R', SITE_SLUG, '--title', title, '--body', body]);
-	if (close) sh('gh', ['issue', 'close', url, '-R', SITE_SLUG], { allowFail: true });
+	const url = sh('gh', ['issue', 'create', '-R', SITE_SLUG, '--title', title, '--body', body], { env: SITE_GH });
+	if (close) sh('gh', ['issue', 'close', url, '-R', SITE_SLUG], { allowFail: true, env: SITE_GH });
 	log(`Raised ${url}`);
 }
 
-function hold(reasons) {
+function hold(reasons, { canAccept = true } = {}) {
 	const list = reasons.map((r) => `- ${r}`).join('\n');
-	/* Alert first: a marker without an alert would block every later run in silence. */
-	alert(`Index release held: ${releaseLabel(PERIOD)}`, `Nothing was published, and the site still shows the previous release. The measurement is kept.\n\n${list}\n\nRun from \`${PUBLISHER_HOME}/pipeline/pipeline\`, with \`PUBLISHER_HOME=${PUBLISHER_HOME}\`:\n\n- \`node publish-month.mjs --period ${PERIOD} --clear-hold\` once the cause is fixed. Every check runs again.\n- \`node publish-month.mjs --period ${PERIOD} --accept-holds\` to publish anyway. The changelog states any scoring change.`);
-	setMarker('held', list);
+	if (issuesTitled(HOLD_TITLE, 'open').length) return log(`Still held:\n${list}`);
+	return alert(HOLD_TITLE, `Nothing was published, and the site still shows the previous release. The measurement is kept.\n\n${list}\n\nNothing more happens while this issue is open. Go to https://github.com/${PIPELINE_SLUG}/actions/workflows/publish-release.yml, choose Run workflow, set the period to ${PERIOD}, and pick:\n\n- **clear-hold** once the cause is fixed. Every check runs again.${canAccept ? '\n- **accept-holds** to publish anyway. The changelog states any scoring change.' : ''}`);
 }
 
 function freshClones() {
@@ -127,7 +145,7 @@ function alreadyPublished() {
 
 function findRun() {
 	const runs = JSON.parse(sh('gh', ['run', 'list', '-R', PIPELINE_SLUG, '--workflow', WORKFLOW, '--limit', '20',
-		'--json', 'databaseId,status,conclusion,createdAt,event']));
+		'--json', 'databaseId,status,conclusion,createdAt,event'], { env: PIPELINE_GH }));
 	return runs.find((r) => r.createdAt.startsWith(PERIOD) && r.event === 'schedule') ?? runs.find((r) => r.createdAt.startsWith(PERIOD)) ?? null;
 }
 
@@ -137,7 +155,7 @@ function restoreRawData(runId, slugs) {
 	rmSync(DATA_DIR, { recursive: true, force: true });
 	mkdirSync(incoming, { recursive: true });
 	mkdirSync(DATA_DIR, { recursive: true });
-	sh('gh', ['run', 'download', String(runId), '-R', PIPELINE_SLUG, '-D', incoming]);
+	sh('gh', ['run', 'download', String(runId), '-R', PIPELINE_SLUG, '-D', incoming], { env: PIPELINE_GH });
 
 	const missing = [];
 	for (const slug of slugs) {
@@ -148,8 +166,6 @@ function restoreRawData(runId, slugs) {
 	rmSync(incoming, { recursive: true, force: true });
 	return missing;
 }
-
-const normaliseUrl = (u) => String(u ?? '').replace(/^https?:\/\/(www\.)?/, '').replace(/[?#].*$/, '').replace(/\/$/, '').toLowerCase();
 
 function priorSnapshot(slug) {
 	const dir = join(SNAPSHOTS, slug);
@@ -176,6 +192,24 @@ function carryPaidEnrichment(slugs) {
 		}
 	}
 	log(`Carried paid enrichment forward for ${carried} businesses`);
+}
+
+/* Returns how many businesses are scored on an earlier month's reading. */
+function useLastReadings(slugs) {
+	const store = JSON.parse(readFileSync(READINGS_FILE, 'utf8'));
+	const entries = slugs.flatMap((slug) => businessRecords(slug).map(({ path, record }) => {
+		const out = applyLastReadings(record, store[readingKey(slug, record.url)], PERIOD, today);
+		if (out.record !== record) writeFileSync(path, JSON.stringify(out.record, null, 2) + '\n');
+		return { slug, original: record, ...out };
+	}));
+	const carried = entries.filter((e) => Object.keys(e.carried).length);
+	for (const slug of slugs) {
+		const byUrl = Object.fromEntries(carried.filter((e) => e.slug === slug).map((e) => [e.record.url, e.carried]));
+		writeFileSync(join(DATA_DIR, slug, '_carried.json'), JSON.stringify(byUrl, null, 2) + '\n');
+	}
+	writeFileSync(READINGS_FILE, JSON.stringify(updateStore(store, entries, PERIOD, today), null, 1) + '\n');
+	log(`${carried.length} businesses keep an earlier reading`);
+	return carried.length;
 }
 
 const receiptTagExists = () => sh('git', ['ls-remote', '--tags', 'origin', `refs/tags/${PERIOD}`], { cwd: PIPELINE_REPO }) !== '';
@@ -234,21 +268,44 @@ function generateAll() {
 	sh('./regenerate-all.sh', [SITE_REPO, '--release', PERIOD], { capture: false });
 }
 
+/* The build runs the site's npm dependencies, and on a runner this process and
+   both clones hold tokens that can write to the live site. So there it happens
+   in a container that sees a copy of the files, and no token, clone or process
+   of ours. The cards it draws are the only thing taken back,
+   and the font is for them: Liberation Sans stands in for Arial. */
+function buildSite() {
+	if (process.env.PUBLISHER_BUILD !== 'container') {
+		const siteNew = join(SITE_REPO, 'new');
+		sh('npm', ['ci', '--no-audit', '--no-fund'], { cwd: siteNew });
+		return sh('npm', ['run', 'build'], { cwd: siteNew, allowFail: true });
+	}
+	const copy = join(PUBLISHER_HOME, 'build-copy');
+	sh('rsync', ['-a', '--delete', '--exclude', '.git', '--exclude', 'node_modules', `${SITE_REPO}/`, `${copy}/`]);
+	/* Setup and build run in one container but fail differently: a registry that is
+	   down throws and is retried tomorrow, and only a site that does not build is a
+	   hold for a person. */
+	const container = sh('docker', ['run', '--detach', '--rm', '-v', `${copy}:/site`, '-w', '/site/new', BUILD_IMAGE, 'sleep', '3600']);
+	const inside = (script, opts) => sh('docker', ['exec', container, 'sh', '-c', script], opts);
+	inside('apt-get update -qq && apt-get install -qq -y fonts-liberation && npm ci --no-audit --no-fund');
+	const build = inside('npm run build 2>&1', { allowFail: true });
+	sh('docker', ['kill', container], { allowFail: true });
+	if (build.ok) sh('rsync', ['-r', '--no-links', '--include', '*/', '--include', '*.png', '--exclude', '*', `${copy}/new/public/og/`, `${SITE_REPO}/new/public/og/`]);
+	return build;
+}
+
 function checkSite() {
 	const bridges = sh('node', ['generate.mjs', '--check-bridges', '--site-root', SITE_REPO], { allowFail: true });
 	if (!bridges.ok) return [`Bridge links no longer resolve: ${bridges.out.slice(-400)}`];
-	const siteNew = join(SITE_REPO, 'new');
-	sh('npm', ['ci', '--no-audit', '--no-fund'], { cwd: siteNew });
-	const build = sh('npm', ['run', 'build'], { cwd: siteNew, allowFail: true });
+	const build = buildSite();
 	return build.ok ? [] : [`The site does not build: ${build.out.slice(-400)}`];
 }
 
 function commitReceipt() {
-	sh('git', ['add', 'data'], { cwd: PIPELINE_REPO });
+	sh('git', ['add', 'data', 'pipeline/last-readings.json'], { cwd: PIPELINE_REPO });
 	const staged = sh('git', ['diff', '--cached', '--name-only'], { cwd: PIPELINE_REPO }).split('\n').filter(Boolean);
-	const expected = new RegExp(`^data/[^/]+/${PERIOD}\\.(json|csv)$`);
+	const expected = new RegExp(`^(data/[^/]+/${PERIOD}\\.(json|csv)|pipeline/last-readings\\.json)$`);
 	const strays = staged.filter((f) => !expected.test(f));
-	if (strays.length) throw new Error(`A release may only add its own snapshots. Also changed: ${strays.slice(0, 5).join(', ')}`);
+	if (strays.length) throw new Error(`A release may only add its own snapshots and readings. Also changed: ${strays.slice(0, 5).join(', ')}`);
 	if (staged.length) {
 		sh('git', ['commit', '--quiet', '-m', `Release ${PERIOD}: published snapshot`, '-m',
 			`The figures on the site for ${releaseLabel(PERIOD)}, including Technical and Content & trust as re-read on ${today}. Automated.`], { cwd: PIPELINE_REPO });
@@ -256,7 +313,11 @@ function commitReceipt() {
 	/* Forced locally only: main() has checked the tag is not on the remote, and a
 	   local one can be left behind by a push that failed. */
 	sh('git', ['tag', '-f', PERIOD], { cwd: PIPELINE_REPO });
-	sh('git', ['push', '--quiet', 'origin', 'main', `refs/tags/${PERIOD}`], { cwd: PIPELINE_REPO });
+	/* Merged after tagging, never rebased: the tag must stay on the code that
+	   scored this release, or next month's check would miss a scoring change
+	   pushed while this was running. */
+	sh('git', ['pull', '--quiet', '--no-rebase', '--no-edit', 'origin', 'main'], { cwd: PIPELINE_REPO });
+	sh('git', ['push', '--quiet', '--atomic', 'origin', 'main', `refs/tags/${PERIOD}`], { cwd: PIPELINE_REPO });
 }
 
 function commitSite(summary) {
@@ -288,6 +349,7 @@ function prepare(run, slugs, manualIds) {
 	carryPaidEnrichment(slugs);
 	log('Re-reading Technical and Content for every business');
 	sh('node', ['backfill-technical.mjs', '--all', '--concurrency', String(RECHECK_CONCURRENCY)], { capture: false });
+	const carriedFirms = useLastReadings(slugs);
 	generateAll();
 
 	const pairs = loadPairs(slugs);
@@ -301,38 +363,40 @@ function prepare(run, slugs, manualIds) {
 		scoringChanges,
 		staleScorecards: staleScorecards(slugs),
 	});
-	return { summary, dates, holds, scoringChanges, expectedCount: slugs.length };
+	return { summary, dates, holds, scoringChanges, carriedFirms, expectedCount: slugs.length };
 }
 
-function writeChangelog({ summary, dates, scoringChanges, expectedCount }) {
-	const entry = changelogEntry(summary, { period: PERIOD, publishedOn: today, recheckedOn: today, scoringChanges, expectedCount, ...dates });
+function writeChangelog({ summary, dates, scoringChanges, carriedFirms, expectedCount }) {
+	const entry = changelogEntry(summary, { period: PERIOD, publishedOn: today, recheckedOn: today, scoringChanges, carriedFirms, expectedCount, ...dates });
 	writeFileSync(changelogPath(), insertChangelogEntry(readFileSync(changelogPath(), 'utf8'), entry, today));
 	return entry;
 }
 
-function noRunYet() {
+/* The measurement is not ready. Normal for the first days of a month, and worth
+   one email after that. */
+function notReady(reason) {
 	const day = Number(today.slice(8, 10));
-	if (day > ALERT_IF_NO_RUN_AFTER_DAY && !hasMarker('no-run')) {
-		alert(`Index release: no measurement for ${releaseLabel(PERIOD)}`, `The monthly workflow has not produced a run this month. GitHub disables scheduled workflows on inactive repositories, so check the Actions tab of ${PIPELINE_SLUG} first.`);
-		setMarker('no-run', today);
+	if (day > ALERT_IF_NOT_READY_AFTER_DAY && !issuesTitled(LATE_TITLE, 'all').length) {
+		alert(LATE_TITLE, `${reason}\n\nGitHub disables scheduled workflows on inactive repositories, so check the Actions tab of ${PIPELINE_SLUG} first.`);
 	}
-	log('No measurement run for this month yet');
+	log(reason);
 }
 
 async function main() {
 	if (!isPeriod(PERIOD)) throw new Error(`--period must look like 2026-11, got '${PERIOD}'`);
 	assertOwnClones();
 	freshClones();
-	if (alreadyPublished()) return log(`${PERIOD} is already published`);
-	if (CLEAR_HOLD) rmSync(markerPath('held'), { force: true });
-	if (hasMarker('held') && !ACCEPT_HOLDS) return log(`${PERIOD} is held. See the issue, or run with --clear-hold or --accept-holds`);
+	/* A dry run may rehearse a month that is already out. */
+	if (!DRY_RUN && alreadyPublished()) return log(`${PERIOD} is already published`);
+	if (CLEAR_HOLD) clearHold();
+	else if (!DRY_RUN && !ACCEPT_HOLDS && issuesTitled(HOLD_TITLE, 'open').length) return log(`${PERIOD} is held. See the issue, or run with --clear-hold or --accept-holds`);
 	/* A public receipt with no matching page means an earlier run stopped halfway.
 	   A re-read now would give different numbers, so a person decides. */
-	if (receiptTagExists()) return hold([`Tag ${PERIOD} is already on the pipeline repo, but the site has no ${releaseLabel(PERIOD)} release. An earlier run stopped between the two pushes. Check the tag, delete it if the receipt is wrong, then run with --clear-hold.`]);
+	if (!DRY_RUN && receiptTagExists()) return hold([`Tag ${PERIOD} is already on the pipeline repo, but the site has no ${releaseLabel(PERIOD)} release. An earlier run stopped between the two pushes. Check the tag, delete it if the receipt is wrong, then use clear-hold.`], { canAccept: false });
 
 	const run = findRun();
-	if (!run) return noRunYet();
-	if (run.status !== 'completed') return log(`Run ${run.databaseId} is still ${run.status}`);
+	if (!run) return notReady(`No measurement run for ${releaseLabel(PERIOD)} yet`);
+	if (run.status !== 'completed') return notReady(`Measurement run ${run.databaseId} is still ${run.status}`);
 	if (run.conclusion !== 'success' && !ACCEPT_HOLDS) return hold([`The measurement run ${run.databaseId} finished as ${run.conclusion}`]);
 
 	const slugs = publishedSlugs();
@@ -349,7 +413,7 @@ async function main() {
 
 	commitReceipt();
 	commitSite(prepared.summary);
-	rmSync(markerPath('held'), { force: true });
+	clearHold();
 	log('Pushed. Waiting for the deploy');
 
 	const live = await waitUntilLive();
@@ -362,7 +426,7 @@ async function main() {
 main().catch((e) => {
 	console.error(e);
 	/* A crash is not a verdict on the data, so it is not a hold: the next daily
-	   run tries again. One alert per day at most, as launchd runs daily. */
-	try { if (PUBLISHER_HOME) alert(`Index release failed: ${PERIOD}`, `The publisher crashed, so nothing further was published. It tries again tomorrow.\n\n\`\`\`\n${String(e.message ?? e).slice(0, 1500)}\n\`\`\``); } catch (alertError) { console.error(alertError); }
+	   run tries again. One alert per day at most, as the schedule is daily. */
+	try { if (PUBLISHER_HOME) alert(`Index release failed: ${PERIOD}`, `The publisher crashed, so nothing further was published. It tries again on the next daily run, until the 28th, unless a hold issue for this month is open. If one is, run it by hand.\n\n\`\`\`\n${String(e.message ?? e).slice(0, 1500)}\n\`\`\``); } catch (alertError) { console.error(alertError); }
 	process.exit(1);
 });

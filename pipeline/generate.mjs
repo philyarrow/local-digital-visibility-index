@@ -221,6 +221,20 @@ function coverage(ranked) {
 
 /* Paid enrichment is bought quarterly and carried forward between, so the
    scorecard says how old it is rather than implying it was read this month. */
+/* Written by publish-month.mjs: which firms are scored on an earlier month's
+   homepage reading, by url. Absent when nothing was carried. */
+async function carriedReadings(indexSlug) {
+	try {
+		return JSON.parse(await readFile(join(DATA_ROOT, indexSlug, '_carried.json'), 'utf8'));
+	} catch (e) {
+		if (e.code === 'ENOENT') return {};
+		throw e;
+	}
+}
+
+const carriedReadingBit = (b, pillar) => (b.carriedReadings?.[pillar]
+	? [`site not readable this month, so read in ${releaseLabel(b.carriedReadings[pillar])}`] : []);
+
 const carriedNote = (signal) => (signal?.carriedFrom ? ` (from ${signal.carriedFrom})` : '');
 
 function hubBanner(cov, quarter) {
@@ -1307,6 +1321,7 @@ function whyThisScore(b) {
 	];
 	if (typeof c.wordCount === 'number') contentBits.push(`homepage: ${c.wordCount.toLocaleString('en-GB')} words`);
 	if (typeof c.contentFreshnessDays === 'number') contentBits.push(`last changed: ${c.contentFreshnessDays} days ago`);
+	contentBits.push(...carriedReadingBit(b, 'content'));
 	if (typeof b.pillarScores?.content === 'number') rows.push(['Content &amp; trust', b.pillarScores.content, contentBits]);
 
 	if (typeof b.pillarScores?.visibility === 'number' && ev.keywordBasket?.length) {
@@ -1337,6 +1352,7 @@ function whyThisScore(b) {
 			`robots.txt allows crawling: ${yn(t.robotsAllowsIndexing)}`,
 			`sitemap: ${yn(t.hasSitemap)}`,
 			`structured data: ${yn(t.hasJsonLd)}`,
+			...carriedReadingBit(b, 'technical'),
 		]]);
 	}
 
@@ -2680,6 +2696,9 @@ function exportJson(ranked, quarter, indexSlug, cfg = null, sectorCfg = null) {
 			/* Published so the homepage-link analysis on the blog is
 			   reproducible from this file, as that piece states it is. */
 			contentChecks: b.evidence?.content ?? null,
+			/* The month Technical or Content was really read, when it was not
+			   this one. Null when both are this month's. */
+			carriedReadings: b.carriedReadings ?? null,
 			/* The identifiers behind the scorecard's sameAs claims. Exported because a
 			   page must not assert anything the dated snapshot cannot reproduce — the
 			   entity identification is now part of what is published, so it has to be
@@ -2826,6 +2845,8 @@ async function main() {
 		console.error('Run score.mjs first: node score.mjs ' + indexSlug);
 		process.exit(1);
 	}
+	const carried = await carriedReadings(indexSlug);
+	ranked = { ...ranked, businesses: ranked.businesses.map((b) => ({ ...b, carriedReadings: carried[b.url] ?? null })) };
 
 	/* Archive mode: write a dated interim measurement and stop.
 
@@ -2845,8 +2866,8 @@ async function main() {
 			status: 'interim',
 			period: measuredPeriod,
 			statusNote:
-				'The measurement as collected, before Technical and Content & trust are re-read from an '
-				+ 'ordinary connection for publication. The published figures for this month are '
+				'The measurement as collected, before Technical and Content & trust are re-read '
+				+ 'for publication. The published figures for this month are '
 				+ `data/${indexSlug}/${measuredPeriod}.json, once that release is out, and on the site at `
 				+ `${SITE}/indices/${indexSlug}/. Firms are not ranked on this file.`,
 		};

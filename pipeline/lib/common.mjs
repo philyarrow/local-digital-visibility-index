@@ -164,3 +164,14 @@ export const PILLARS = [
 	{ key: 'ai', label: 'AI search presence', weight: 15 },
 	{ key: 'content', label: 'Content & trust', weight: 10 },
 ];
+
+/* One homepage request, shared by the Technical and Content checks of one firm.
+   As two requests a site could answer one and bot-check the other, and the bot
+   page's missing viewport and noindex were read as the firm's own faults. */
+export function homepageOnce(fetchImpl = fetchHomepage) {
+	let answer = null;
+	return async (...args) => {
+		answer ??= fetchImpl(...args);
+		return (await answer).clone();
+	};
+}
